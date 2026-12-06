@@ -1,6 +1,16 @@
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+
+const EXT_LOG = join(homedir(), "TTS_AI", "tts-ext.log");
+function extLog(event: string, details = ""): void {
+  try {
+    appendFileSync(EXT_LOG, `[${new Date().toISOString()}] ${event}${details ? ` — ${details}` : ""}\n`, "utf8");
+  } catch {
+    /* лог не должен ломать озвучку */
+  }
+}
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -60,7 +70,11 @@ async function synthesize(text: string, voice: string, speed: number): Promise<{
 let playProc: ReturnType<typeof spawn> | null = null;
 
 function stopWav(): boolean {
-  if (!playProc) return false;
+  if (!playProc) {
+    extLog("stop: playProc пуст");
+    return false;
+  }
+  extLog("stop: kill");
   try {
     playProc.kill();
   } catch {
@@ -77,6 +91,7 @@ function playWavAsync(path: string): void {
   stopWav();
   const ps = `(New-Object Media.SoundPlayer '${path.replace(/'/g, "''")}').PlaySync()`;
   playProc = spawn("powershell", ["-NoProfile", "-Command", ps], { windowsHide: true });
+  extLog("play start", path);
   widgetSetter?.(["🔊 играет речь… Escape или /stopvoice — остановить"]);
   const clear = () => {
     playProc = null;
@@ -193,9 +208,11 @@ export default function (pi: ExtensionAPI) {
       }
     };
     try {
+      extLog("session_start: onTerminalInput зарегистрирован");
       ctx.ui.onTerminalInput?.((data: string) => {
         // одиночный ESC (возможно двойной) — останавливаем речь
         if (playProc && (data === "\x1b" || data === "\x1b\x1b" || data.startsWith("\x1b\x1b"))) {
+          extLog("escape получен", JSON.stringify(data));
           stopWav();
           ctx.ui.notify("Речь остановлена (Escape).", "info");
           return { consume: true };
