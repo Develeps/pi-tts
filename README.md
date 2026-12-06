@@ -24,3 +24,9 @@ cp index.ts ~/.pi/agent/extensions/tts/
 ## Лицензия
 
 MIT
+
+## MCP-сервер (`tts_mcp.py`)
+
+Отдельный stdio MCP-сервер (`python tts_mcp.py`, порт синтеза 8765): инструменты
+`speak` (асинхронное проигрывание, вызов не блокируется) и `stop_speak`
+(остановка речи). Подключается в `~/.pi/agent/mcp.json`.
