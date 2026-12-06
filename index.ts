@@ -71,16 +71,19 @@ function stopWav(): boolean {
 }
 
 /** Проигрывает WAV в фоне, не блокируя инструмент. */
+let widgetSetter: ((lines: string[] | undefined) => void) | null = null;
+
 function playWavAsync(path: string): void {
   stopWav();
   const ps = `(New-Object Media.SoundPlayer '${path.replace(/'/g, "''")}').PlaySync()`;
   playProc = spawn("powershell", ["-NoProfile", "-Command", ps], { windowsHide: true });
-  playProc.on("exit", () => {
+  widgetSetter?.(["🔊 играет речь… Escape или /stopvoice — остановить"]);
+  const clear = () => {
     playProc = null;
-  });
-  playProc.on("error", () => {
-    playProc = null;
-  });
+    widgetSetter?.(undefined);
+  };
+  playProc.on("exit", clear);
+  playProc.on("error", clear);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -182,9 +185,17 @@ export default function (pi: ExtensionAPI) {
 
   // Escape останавливает проигрывание речи (только когда она играет).
   pi.on("session_start", async (_event, ctx) => {
+    widgetSetter = (lines) => {
+      try {
+        ctx.ui.setWidget?.("tts-playing", lines);
+      } catch {
+        /* widget недоступен */
+      }
+    };
     try {
       ctx.ui.onTerminalInput?.((data: string) => {
-        if (playProc && data === "\x1b") {
+        // одиночный ESC (возможно двойной) — останавливаем речь
+        if (playProc && (data === "\x1b" || data === "\x1b\x1b" || data.startsWith("\x1b\x1b"))) {
           stopWav();
           ctx.ui.notify("Речь остановлена (Escape).", "info");
           return { consume: true };
@@ -195,4 +206,5 @@ export default function (pi: ExtensionAPI) {
       /* onTerminalInput доступен только в интерактивном режиме */
     }
   });
+
 }
