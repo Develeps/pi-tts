@@ -1,6 +1,6 @@
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
 const EXT_LOG = join(homedir(), "TTS_AI", "tts-ext.log");
@@ -68,6 +68,25 @@ async function synthesize(text: string, voice: string, speed: number): Promise<{
 
 /** Текущий процесс проигрывания WAV (для остановки по Escape). */
 let playProc: ReturnType<typeof spawn> | null = null;
+
+/** Убивает любой сторонний плеер SoundPlayer (например из MCP tts_mcp.py). */
+function killExternalPlayers(): boolean {
+  try {
+    const r = spawnSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*SoundPlayer*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+      ],
+      { windowsHide: true, timeout: 10_000 },
+    );
+    extLog("killExternalPlayers", `код=${r.status}`);
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
 
 function stopWav(): boolean {
   if (!playProc) {
@@ -210,12 +229,16 @@ export default function (pi: ExtensionAPI) {
     try {
       extLog("session_start: onTerminalInput зарегистрирован");
       ctx.ui.onTerminalInput?.((data: string) => {
-        // одиночный ESC (возможно двойной) — останавливаем речь
-        if (playProc && (data === "\x1b" || data === "\x1b\x1b" || data.startsWith("\x1b\x1b"))) {
+        // одиночный ESC (возможно двойной) — останавливаем речь,
+        // в том числе плееры, запущенные извне (MCP tts_mcp.py)
+        if (data === "\x1b" || data === "\x1b\x1b" || data.startsWith("\x1b\x1b")) {
           extLog("escape получен", JSON.stringify(data));
-          stopWav();
-          ctx.ui.notify("Речь остановлена (Escape).", "info");
-          return { consume: true };
+          const own = stopWav();
+          const external = killExternalPlayers();
+          if (own || external) {
+            ctx.ui.notify("Речь остановлена (Escape).", "info");
+            return { consume: true };
+          }
         }
         return undefined;
       });
