@@ -56,8 +56,10 @@ def _ensure_server() -> None:
     if not SERVER_PY.exists():
         raise RuntimeError(f"Не найден {SERVER_PY}")
 
+    # pythonw.exe — без консольного окна
+    pyw = Path(sys.executable).with_name("pythonw.exe")
     subprocess.Popen(
-        [sys.executable, str(SERVER_PY)],
+        [str(pyw) if pyw.exists() else sys.executable, str(SERVER_PY)],
         cwd=str(HERE),
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         stdout=open(HERE / "server.log", "a", encoding="utf-8"),
@@ -75,50 +77,22 @@ def _ensure_server() -> None:
     raise RuntimeError(f"TTS-сервер не поднялся за 90с. Лог: {HERE / 'server.log'}")
 
 
-_PLAY_PROC: subprocess.Popen | None = None
-
-
-def _play(path: str) -> str:
-    """Проигрывает WAV в фоне, не блокируя вызов MCP."""
-    global _PLAY_PROC
-    _stop_play()
-    ps = "(New-Object Media.SoundPlayer '%s').PlaySync()" % path.replace("'", "''")
-    # только CREATE_NO_WINDOW: комбинация с DETACHED_PROCESS приводила
-    # к мгновенному выходу powershell (тихое проигрывание)
-    _PLAY_PROC = subprocess.Popen(
-        ["powershell", "-NoProfile", "-Command", ps],
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    return "started"
+def _play(path: str) -> bool:
+    """Проигрывает WAV через TTS-сервер (winsound) — без новых процессов и окон."""
+    try:
+        r = _http_json("POST", "/play", {"wav": path}, timeout=5)
+        return bool(r.get("ok"))
+    except Exception:
+        return False
 
 
 def _stop_play() -> bool:
-    """Останавливает текущее проигрывание (свой процесс и любой SoundPlayer)."""
-    global _PLAY_PROC
-    killed = False
-    if _PLAY_PROC is not None:
-        try:
-            _PLAY_PROC.kill()
-            killed = True
-        except Exception:
-            pass
-        _PLAY_PROC = None
-    # плюс любой сторонний плеер SoundPlayer (на случай запуска извне)
+    """Останавливает проигрывание на сервере."""
     try:
-        r = subprocess.run(
-            [
-                "powershell", "-NoProfile", "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
-                "Where-Object { $_.CommandLine -like '*SoundPlayer*' } | "
-                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-            ],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=10,
-        )
-        killed = True
+        r = _http_json("POST", "/stop", {}, timeout=5)
+        return bool(r.get("ok"))
     except Exception:
-        pass
-    return killed
+        return False
 
 
 @mcp.tool()
@@ -152,8 +126,9 @@ def speak(text: str, voice: str = "aidar", speed: float = 1.0, play: bool = True
     wav = result.get("wav", "?")
     seconds = result.get("seconds", "?")
     if play:
-        _play(wav)
-        return f"Озвучено (играет в фоне): {wav} (синтез {seconds}с, голос {voice})"
+        ok = _play(wav)
+        status = "играет в фоне" if ok else "НЕ удалось проиграть"
+        return f"Озвучено ({status}): {wav} (синтез {seconds}с, голос {voice})"
     return f"Сохранено: {wav} (синтез {seconds}с, голос {voice})"
 
 

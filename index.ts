@@ -1,6 +1,6 @@
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
 const EXT_LOG = join(homedir(), "TTS_AI", "tts-ext.log");
@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 
 const TTS_DIR = process.env.TTS_AI_DIR ?? join(homedir(), "TTS_AI");
-const PY = join(TTS_DIR, "venv", "Scripts", "python.exe");
+// pythonw.exe — без консольного окна (python.exe + detached создаёт видимую консоль)
+const PY = join(TTS_DIR, "venv", "Scripts", "pythonw.exe");
 const SERVER = join(TTS_DIR, "tts_server.py");
 const BASE_URL = "http://127.0.0.1:8765";
 
@@ -38,10 +39,9 @@ async function ensureServer(): Promise<string | null> {
     return `Не найдены ${PY} или ${SERVER}. Установите зависимости в ${TTS_DIR} (см. README.md).`;
   }
 
-  // spawn detached server
+  // spawn сервер: pythonw сам по себе не имеет консоли
   spawn(PY, [SERVER], {
     cwd: TTS_DIR,
-    detached: true,
     stdio: "ignore",
     windowsHide: true,
   }).unref();
@@ -66,58 +66,48 @@ async function synthesize(text: string, voice: string, speed: number): Promise<{
   return { wav: json.wav, seconds: json.seconds ?? 0 };
 }
 
-/** Текущий процесс проигрывания WAV (для остановки по Escape). */
-let playProc: ReturnType<typeof spawn> | null = null;
-
-/** Убивает любой сторонний плеер SoundPlayer (например из MCP tts_mcp.py). */
-function killExternalPlayers(): boolean {
-  try {
-    const r = spawnSync(
-      "powershell",
-      [
-        "-NoProfile",
-        "-Command",
-        "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*SoundPlayer*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-      ],
-      { windowsHide: true, timeout: 10_000 },
-    );
-    extLog("killExternalPlayers", `код=${r.status}`);
-    return r.status === 0;
-  } catch {
-    return false;
-  }
-}
-
-function stopWav(): boolean {
-  if (!playProc) {
-    extLog("stop: playProc пуст");
-    return false;
-  }
-  extLog("stop: kill");
-  try {
-    playProc.kill();
-  } catch {
-    /* уже мёртв */
-  }
-  playProc = null;
-  return true;
-}
-
-/** Проигрывает WAV в фоне, не блокируя инструмент. */
+/** Проигрывание и остановка — внутри TTS-сервера (winsound), без новых процессов и окон. */
 let widgetSetter: ((lines: string[] | undefined) => void) | null = null;
 
-function playWavAsync(path: string): void {
-  stopWav();
-  const ps = `(New-Object Media.SoundPlayer '${path.replace(/'/g, "''")}').PlaySync()`;
-  playProc = spawn("powershell", ["-NoProfile", "-Command", ps], { windowsHide: true });
-  extLog("play start", path);
-  widgetSetter?.(["🔊 играет речь… Escape или /stopvoice — остановить"]);
-  const clear = () => {
-    playProc = null;
-    widgetSetter?.(undefined);
-  };
-  playProc.on("exit", clear);
-  playProc.on("error", clear);
+async function serverPlay(path: string, secondsHint: number): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE_URL}/play`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wav: path, seconds_hint: secondsHint }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    extLog("play start", path);
+    return res.ok;
+  } catch (e) {
+    extLog("play error", String(e));
+    return false;
+  }
+}
+
+async function serverStop(): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE_URL}/stop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(5_000),
+    });
+    extLog("stop: ok", `код=${res.status}`);
+    return res.ok;
+  } catch (e) {
+    extLog("stop: error", String(e));
+    return false;
+  }
+}
+
+function playWavAsync(path: string, secondsHint = 0): void {
+  void serverPlay(path, secondsHint).then((ok) => {
+    if (!ok) return;
+    widgetSetter?.(["🔊 играет речь… Escape или /stopvoice — остановить"]);
+    // снимаем виджет с запасом по длительности
+    setTimeout(() => widgetSetter?.(undefined), (secondsHint + 1) * 1000);
+  });
 }
 
 export default function (pi: ExtensionAPI) {
@@ -163,7 +153,7 @@ export default function (pi: ExtensionAPI) {
 
       try {
         const { wav, seconds } = await synthesize(text, voice, speed);
-        if (play) playWavAsync(wav);
+        if (play) playWavAsync(wav, seconds);
         return {
           content: [
             {
@@ -202,7 +192,7 @@ export default function (pi: ExtensionAPI) {
       }
       try {
         const { wav, seconds } = await synthesize(text, voice, 1.0);
-        playWavAsync(wav);
+        playWavAsync(wav, seconds);
         ctx.ui.notify(`Готово: ${wav} (${seconds}с). Escape — остановить.`, "info");
       } catch (e) {
         ctx.ui.notify(`Ошибка: ${e instanceof Error ? e.message : String(e)}`, "error");
@@ -213,7 +203,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("stopvoice", {
     description: "Остановить текущее проигрывание речи",
     handler: async (_args, ctx) => {
-      ctx.ui.notify(stopWav() ? "Речь остановлена." : "Сейчас ничего не играет.", "info");
+      const ok = await serverStop();
+      widgetSetter?.(undefined);
+      ctx.ui.notify(ok ? "Речь остановлена." : "Не удалось остановить (сервер недоступен).", "info");
     },
   });
 
@@ -233,12 +225,13 @@ export default function (pi: ExtensionAPI) {
         // в том числе плееры, запущенные извне (MCP tts_mcp.py)
         if (data === "\x1b" || data === "\x1b\x1b" || data.startsWith("\x1b\x1b")) {
           extLog("escape получен", JSON.stringify(data));
-          const own = stopWav();
-          const external = killExternalPlayers();
-          if (own || external) {
-            ctx.ui.notify("Речь остановлена (Escape).", "info");
-            return { consume: true };
-          }
+          void serverStop().then((ok) => {
+            if (ok) {
+              widgetSetter?.(undefined);
+              ctx.ui.notify("Речь остановлена (Escape).", "info");
+            }
+          });
+          return { consume: true };
         }
         return undefined;
       });
